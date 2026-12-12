@@ -1450,6 +1450,105 @@ fn hovering_the_applied_profile_drops_the_last_hover() {
     assert!(h.app.hover_preview.is_none(), "the applied profile is shown, not the last hovered one");
 }
 
+/// A film pack of hundreds of imported LUTs: the browser builds only the cells in view (and
+/// raises the variant-texture budget for them), not a tile for every profile every frame.
+#[test]
+fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    const PACK: &str = "VSCO Film";
+    for i in 0..200 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:vsco-{i:03}"),
+            name: format!("Portra {i:03}"),
+            group: PACK.into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    let r = h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    assert_eq!(r["result"]["open"], true, "{r}");
+    h.settle(SETTLE);
+    h.step();
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    let first = cells(&h);
+    // built-in groups plus a window of rows, never the whole 200
+    assert!(!first.is_empty(), "the browser builds cells");
+    assert!(first.len() < 80, "{} cells built (not the whole pack)", first.len());
+    assert!(h.app.renderer.variant_textures() < 80, "{} thumbnails", h.app.renderer.variant_textures());
+    // scrolling brings the pack (and later pack rows) into view
+    let r = h.request("ui.hoverWidget", json!({"id": first.first().cloned().unwrap_or_default()}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..40 {
+        h.request("ui.scroll", json!({"dy": -600}), t);
+        h.step();
+    }
+    h.step();
+    let later = cells(&h);
+    assert!(later.iter().any(|w| w.starts_with("profileCell:lut:vsco-")), "the pack is listed after scrolling: {later:?}");
+    let deep = later.iter().filter_map(|w| w.strip_prefix("profileCell:lut:vsco-")).filter_map(|n| n.parse::<usize>().ok()).max();
+    assert!(deep.is_some_and(|n| n > 50), "scrolled pack rows: {deep:?}");
+    assert!(later.len() < 80, "{} cells still built after scrolling", later.len());
+    h.settle(SETTLE);
+}
+
+/// Typing in the browser's search narrows the groups and cells to the matches; clearing it
+/// brings the full list back.
+#[test]
+fn profile_browser_search_narrows_the_list() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    for i in 0..40 {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: format!("lut:pack-{i:03}"),
+            name: format!("Look {i:03}"),
+            group: "Film Pack".into(),
+            file: String::new(),
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    h.settle(SETTLE);
+    // the search field registers on a real pass; wait for it under load
+    h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| w == "profileSearch"));
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    // the pack is below the built-ins until searched or scrolled
+    let r = h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    assert_eq!(r["ok"], true, "search field: {r}");
+    h.settle(SETTLE);
+    let r = h.request("ui.text", json!({"text": "Look 007"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    h.step();
+    let filtered = cells(&h);
+    assert!(filtered.iter().any(|w| w.contains("pack-007")), "the match is listed: {filtered:?}");
+    assert!(!filtered.iter().any(|w| w.contains("pack-008")), "non-matches are hidden: {filtered:?}");
+    // Escape clears the field, so the built-ins (above the pack) are listed again
+    let r = h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.request("ui.key", json!({"key": "esc"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let cleared = cells(&h);
+    assert!(cleared.iter().any(|w| w.contains("lc.color") || w.contains("lc.vivid")), "cleared search shows the built-ins again: {cleared:?}");
+    h.settle(SETTLE);
+}
+
+/// Alt+Shift+P opens the Profile Browser from the keymap default.
+#[test]
+fn alt_shift_p_opens_the_profile_browser() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.settle(SETTLE);
+    assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "panel.profiles"), Some("Alt+Shift+P"), "declared default");
+    h.request("ui.key", json!({"key": "p", "alt": true, "shift": true}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "Alt+Shift+P opens the browser");
+    h.settle(SETTLE);
+}
+
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
 /// another photo, which shows none (issue #2392); an edit to the photo drops the mark.
 #[test]
